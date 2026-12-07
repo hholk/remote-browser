@@ -33,11 +33,15 @@ export function createPxView(options: PxViewOptions): PxView {
   let canvas: HTMLCanvasElement | null = null;
   let detachInput = () => {};
   let cancelPaint = () => {};
+  let painting = false;
+  let pending: PxFrame | null = null;
   let destroyed = false;
 
   const removeCanvas = () => {
     cancelPaint();
     cancelPaint = () => {};
+    painting = false;
+    pending = null;
     detachInput();
     detachInput = () => {};
     canvas?.remove();
@@ -64,6 +68,16 @@ export function createPxView(options: PxViewOptions): PxView {
     options.onEnterDom?.(tab);
   };
 
+  const render = (target: HTMLCanvasElement, frame: PxFrame) => {
+    painting = true;
+    cancelPaint = paintPxFrame(target, frame, options.createImage, () => {
+      painting = false;
+      const next = pending;
+      pending = null;
+      if (next !== null) render(target, next);
+    });
+  };
+
   return {
     handle(message) {
       if (destroyed) return;
@@ -77,8 +91,8 @@ export function createPxView(options: PxViewOptions): PxView {
       }
       if (message.tab !== activeTab || modes.get(message.tab) !== "px") return;
       const target = enterPx(message.tab);
-      cancelPaint();
-      cancelPaint = paintPxFrame(target, message, options.createImage);
+      if (painting) pending = message;
+      else render(target, message);
     },
     selectTab(tab) {
       if (destroyed || tab === activeTab) return;
@@ -100,21 +114,36 @@ export function paintPxFrame(
   canvas: HTMLCanvasElement,
   frame: Pick<PxFrame, "data" | "w" | "h">,
   createImage: () => HTMLImageElement = () => new Image(),
+  onComplete: () => void = () => {},
 ): () => void {
-  canvas.width = positiveDimension(frame.w);
-  canvas.height = positiveDimension(frame.h);
   const context = canvas.getContext("2d");
-  if (context === null) return () => {};
+  if (context === null) {
+    let live = true;
+    queueMicrotask(() => { if (live) onComplete(); });
+    return () => { live = false; };
+  }
   const image = createImage();
   let live = true;
   image.onload = () => {
     if (!live) return;
-    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const width = positiveDimension(frame.w);
+    const height = positiveDimension(frame.h);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    context.drawImage(image, 0, 0, width, height);
+    live = false;
+    onComplete();
+  };
+  image.onerror = () => {
+    if (!live) return;
+    live = false;
+    onComplete();
   };
   image.src = frame.data.startsWith("data:") ? frame.data : `data:image/jpeg;base64,${frame.data}`;
   return () => {
     live = false;
     image.onload = null;
+    image.onerror = null;
   };
 }
 
@@ -194,6 +223,10 @@ export function attachPxInput(options: PxInputOptions): () => void {
   const onKey = (event: KeyboardEvent, kind: "down" | "up") => {
     if (!event.isTrusted) return;
     event.preventDefault();
+    if (event.key === "@" && !event.metaKey && (!event.ctrlKey || event.altKey)) {
+      if (kind === "down") options.send({ t: "text", tab: options.tab, insert: "@" });
+      return;
+    }
     options.send({
       t: "key",
       tab: options.tab,

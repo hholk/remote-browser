@@ -148,6 +148,13 @@ export function attachKeyCapture(options: KeyCaptureOptions): () => void {
     if (kind === "down" && event.key === "Enter" && target !== undefined && isEchoField(target)) {
       options.flushComposing?.(target);
     }
+    if (event.key === "@" && event.altKey && !event.metaKey && target !== undefined && isEchoField(target)) {
+      if (kind === "down") {
+        options.send({ t: "text", tab: options.tab, insert: "@" });
+        options.forwardedClock?.mark(nearestNodeId(target, options.getNodeId), now());
+      }
+      return;
+    }
     options.send({
       t: "key",
       tab: options.tab,

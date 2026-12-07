@@ -1,3 +1,4 @@
+import { AtButton } from "./chrome/at-button";
 /** Viewer shell layout. */
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { AgentMsg, Down, eventWithTime, TabId } from "@mirror/protocol";
@@ -24,6 +25,7 @@ import { createServerClock, DEFAULT_LIVE_BUFFER_MS } from "./clock";
 import { createResyncController, type ResyncTabState, RESYNC_WINDOW_MS } from "./resync";
 import { connectGateway, type GatewayConnectionState, type GatewaySocket } from "./ws";
 import { createFileUploadRelay } from "./uploads";
+import { DEFAULT_SITE, openTarget } from "./open-target";
 import "@rrweb/replay/dist/style.css";
 import "./app.css";
 
@@ -102,6 +104,29 @@ export function App() {
     let sessionId: string | null = null;
     let currentTab: TabId | null = null;
     let pxView: PxView | null = null;
+    const pageUrl = new URL(window.location.href);
+    const suppliedOpen = pageUrl.searchParams.has("open");
+    const requestedUrl = suppliedOpen ? openTarget(pageUrl.searchParams.get("open") ?? "") : null;
+    let pendingOpen = requestedUrl;
+    let considerBlank = !suppliedOpen;
+    let tabUrl: string | null = null;
+    if (suppliedOpen) {
+      pageUrl.searchParams.delete("open");
+      window.history.replaceState(window.history.state, "", pageUrl.pathname + pageUrl.search + pageUrl.hash);
+    }
+    const maybeNavigate = () => {
+      if (!driver || currentTab === null || socket === null) return;
+      if (pendingOpen !== null) {
+        const url = pendingOpen;
+        pendingOpen = null;
+        socket.send({ t: "nav", tab: currentTab, action: "go", url });
+      } else if (considerBlank && tabUrl !== null && tabUrl !== "") {
+        considerBlank = false;
+        if (tabUrl === "about:blank") {
+          socket.send({ t: "nav", tab: currentTab, action: "go", url: DEFAULT_SITE });
+        }
+      }
+    };
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const reportViewport = () => {
       resizeTimer = null;
@@ -241,6 +266,7 @@ export function App() {
           driver = message.role === "driver";
           if (driver) setDriverId(message.viewerId);
           scheduleViewport(0);
+          maybeNavigate();
         }
         if (message.t === "driver") {
           setDriverId(message.viewerId);
@@ -250,6 +276,7 @@ export function App() {
           // Presence rebroadcasts the current driver on every join. Only a real role transition
           // needs a fresh measurement; resending an unchanged view rebuilds the remote epoch.
           if (driver && !wasDriver) scheduleViewport(0);
+          maybeNavigate();
         }
         if (message.t === "presence") setViewers(message.viewers);
         if (message.t === "clip") {
@@ -263,6 +290,7 @@ export function App() {
           if (tabChanged) scheduleViewport(0);
         }
         if (message.t === "chrome") {
+          if (message.tab === currentTab) { tabUrl = message.url; maybeNavigate(); }
           setChromeByTab((current) => ({ ...current, [message.tab]: message }));
           setActiveTab((current) => current ?? message.tab);
         }
@@ -275,6 +303,8 @@ export function App() {
           if (active !== undefined) {
             const tabChanged = currentTab !== active.id;
             currentTab = active.id;
+            tabUrl = active.url;
+            maybeNavigate();
             setActiveTab(active.id);
             pxView?.selectTab(active.id);
             if (mirror.getActiveTab() !== null && mirror.getActiveTab() !== active.id) {
@@ -337,6 +367,8 @@ export function App() {
       />
       <header id="connection-state" data-state={connection}>
         <span>{connection}</span>
+        <AtButton tab={activeTab} connection={connection} viewerId={viewerId} driverId={driverId}
+          send={(message) => socketRef.current?.send(message)} />
         <Presence
           viewers={viewers}
           viewerId={viewerId}

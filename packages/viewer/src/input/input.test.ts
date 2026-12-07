@@ -420,6 +420,24 @@ describe("P1 input capture", () => {
     expect(browserShortcut.preventDefault).toHaveBeenCalledOnce();
   });
 
+  it.each([{ code: "KeyQ", ctrlKey: true }, { code: "KeyL", ctrlKey: false }])(
+    "inserts an actual Alt-produced @ once without sending a shortcut", (keys) => {
+      const doc = new FakeDocument();
+      const input = new FakeElement(40);
+      input.tagName = "INPUT";
+      doc.activeElement = input;
+      const sent: Up[] = [];
+      attachKeyCapture({ doc: doc as unknown as Document, tab: "T1", getNodeId: () => 40,
+        send: (message) => sent.push(message) });
+      const down = keyboard(input, "@", { ...keys, altKey: true });
+      const up = keyboard(input, "@", { ...keys, altKey: true });
+      doc.fire("keydown", down);
+      doc.fire("keyup", up);
+      expect(down.preventDefault).not.toHaveBeenCalled();
+      expect(sent).toEqual([{ t: "text", tab: "T1", insert: "@" }]);
+    },
+  );
+
   it("allows native paste in an input, forwards text, and avoids an orphan value duplicate", () => {
     const doc = new FakeDocument();
     const input = new FakeElement(40);

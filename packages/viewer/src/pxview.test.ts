@@ -7,6 +7,7 @@ type Listener = (event: never) => void;
 
 class FakeImage {
   onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
   src = "";
 }
 
@@ -15,8 +16,13 @@ class FakeCanvas {
   readonly listeners = new Map<string, Set<Listener>>();
   className = "";
   tabIndex = -1;
-  width = 300;
-  height = 150;
+  private currentWidth = 300;
+  private currentHeight = 150;
+  resets = 0;
+  get width() { return this.currentWidth; }
+  set width(value: number) { this.resets++; this.currentWidth = value; }
+  get height() { return this.currentHeight; }
+  set height(value: number) { this.resets++; this.currentHeight = value; }
   parent: FakeContainer | null = null;
   readonly drawImage = vi.fn();
   readonly focus = vi.fn();
@@ -108,10 +114,10 @@ describe("P2 viewer pixel fallback", () => {
 
     expect(enterPx).toHaveBeenCalledWith("tab-1");
     expect(container.child).toBe(container.canvas);
-    expect(container.canvas.width).toBe(800);
-    expect(container.canvas.height).toBe(400);
     expect(images[0]?.src).toBe("data:image/jpeg;base64,jpeg-base64");
     images[0]?.onload?.();
+    expect(container.canvas.width).toBe(800);
+    expect(container.canvas.height).toBe(400);
     expect(container.canvas.drawImage).toHaveBeenCalledWith(images[0], 0, 0, 800, 400);
 
     container.canvas.fire("mousedown", mouse());
@@ -132,6 +138,18 @@ describe("P2 viewer pixel fallback", () => {
       },
     ]);
 
+    for (const modifiers of [
+      { code: "KeyL", altKey: true },
+      { code: "KeyQ", altKey: true, ctrlKey: true },
+      { code: "Digit2", shiftKey: true },
+    ]) {
+      const start = sent.length;
+      const event = mouse({ key: "@", ...modifiers });
+      container.canvas.fire("keydown", event);
+      container.canvas.fire("keyup", event);
+      expect(sent.slice(start)).toEqual([{ t: "text", tab: "tab-1", insert: "@" }]);
+    }
+
     view.handle({ t: "mode", tab: "tab-1", mode: "dom" });
     expect(enterDom).toHaveBeenCalledWith("tab-1");
     expect(view.getCanvas()).toBeNull();
@@ -140,6 +158,59 @@ describe("P2 viewer pixel fallback", () => {
 
     view.handle({ t: "px", tab: "tab-1", data: "late", w: 1, h: 1 });
     expect(images).toHaveLength(1);
+  });
+
+  it("paints the first and newest frame during a burst", () => {
+    const container = new FakeContainer();
+    const images: FakeImage[] = [];
+    const view = createPxView({
+      container: container as unknown as HTMLElement,
+      send: vi.fn(), onEnterPx: vi.fn(),
+      createImage: () => {
+        const image = new FakeImage();
+        images.push(image);
+        return image as unknown as HTMLImageElement;
+      },
+    });
+    view.selectTab("tab-1");
+    view.handle({ t: "mode", tab: "tab-1", mode: "px" });
+    const frame = (data: string) => view.handle({ t: "px", tab: "tab-1", data, w: 800, h: 400 });
+    frame("first"); frame("middle"); frame("last");
+    expect(images).toHaveLength(1);
+    expect(container.canvas.width).toBe(300);
+    images[0]?.onload?.();
+    expect(container.canvas.drawImage).toHaveBeenCalledTimes(1);
+    expect(images).toHaveLength(2);
+    expect(images[1]?.src).toBe("data:image/jpeg;base64,last");
+    const resets = container.canvas.resets;
+    images[1]?.onload?.();
+    expect(container.canvas.drawImage).toHaveBeenCalledTimes(2);
+    expect(container.canvas.resets).toBe(resets);
+  });
+
+  it("continues after decode errors and ignores callbacks after leaving the tab", () => {
+    const container = new FakeContainer();
+    const images: FakeImage[] = [];
+    const view = createPxView({
+      container: container as unknown as HTMLElement,
+      send: vi.fn(), onEnterPx: vi.fn(),
+      createImage: () => {
+        const image = new FakeImage();
+        images.push(image);
+        return image as unknown as HTMLImageElement;
+      },
+    });
+    view.selectTab("tab-1");
+    view.handle({ t: "mode", tab: "tab-1", mode: "px" });
+    view.handle({ t: "px", tab: "tab-1", data: "bad", w: 800, h: 400 });
+    view.handle({ t: "px", tab: "tab-1", data: "next", w: 800, h: 400 });
+    images[0]?.onerror?.();
+    expect(images[1]?.src).toBe("data:image/jpeg;base64,next");
+    const stale = images[1]?.onload;
+    view.selectTab("tab-2");
+    stale?.();
+    expect(container.canvas.drawImage).not.toHaveBeenCalled();
+    view.destroy();
   });
 
   it("leaves the mirror host untouched while DOM mode owns it", () => {

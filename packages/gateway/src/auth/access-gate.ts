@@ -239,6 +239,12 @@ function gatePage(error?: string): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Mirror access</title>
+<style>
+  :root { font-family: system-ui, sans-serif; }
+  @media (forced-colors: none) { :root { color-scheme: dark; color: #e5eaf2; background: #171b23; } }
+  body { margin: 2rem auto; padding: 0 1rem; max-width: 32rem; }
+  input, button { font: inherit; padding: .5rem; }
+</style>
 <main>
   <h1>Mirror access</h1>
   ${errorMarkup}
