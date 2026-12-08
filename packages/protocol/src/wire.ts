@@ -112,6 +112,7 @@ export type Down =
     }
   /** Announces the current driver's viewerId. */
   | { t: "driver"; viewerId: string }
+  | { t: "region"; region: string; regions: { id: string; label: string }[] }
   | { t: "clip"; text: string }
   | { t: "presence"; viewers: PresenceEntry[] };
 
@@ -190,6 +191,7 @@ const DOWN_TAGS: ReadonlySet<string> = new Set([
   "download",
   "filepick",
   "driver",
+  "region",
   "clip",
   "presence",
 ]);
@@ -240,4 +242,74 @@ export function decodeDown(raw: string): Down {
 /** Gateway side: decode a viewer message. Throws on unknown/garbled input. */
 export function decodeUp(raw: string): Up {
   return decode(raw, UP_TAGS, "Up") as Up;
+}
+
+export type BinaryPxFormat = "webp" | "jpeg";
+
+export interface BinaryPxFrame {
+  tab: TabId;
+  w: number;
+  h: number;
+  format: BinaryPxFormat;
+  mime: "image/webp" | "image/jpeg";
+  bytes: Uint8Array;
+}
+
+const PX_MAGIC_0 = 0x50; // P
+const PX_MAGIC_1 = 0x58; // X
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+/**
+ * Compact binary pixel frame envelope:
+ * [0x50, 0x58, format(1=webp,2=jpeg), tabLen(u8), w(u16be), h(u16be), ...tabUtf8, ...imageBytes]
+ */
+export function encodeBinaryPxFrame(
+  tab: TabId,
+  w: number,
+  h: number,
+  format: BinaryPxFormat,
+  payload: Uint8Array,
+): Uint8Array {
+  const tabBytes = textEncoder.encode(tab);
+  if (tabBytes.length === 0 || tabBytes.length > 255) {
+    throw new RangeError("binary px tab id must be 1..255 UTF-8 bytes");
+  }
+  const out = new Uint8Array(8 + tabBytes.length + payload.byteLength);
+  out[0] = PX_MAGIC_0;
+  out[1] = PX_MAGIC_1;
+  out[2] = format === "webp" ? 1 : 2;
+  out[3] = tabBytes.length;
+  const cw = Math.max(1, Math.min(65_535, Math.round(w)));
+  const ch = Math.max(1, Math.min(65_535, Math.round(h)));
+  out[4] = (cw >>> 8) & 0xff;
+  out[5] = cw & 0xff;
+  out[6] = (ch >>> 8) & 0xff;
+  out[7] = ch & 0xff;
+  out.set(tabBytes, 8);
+  out.set(payload, 8 + tabBytes.length);
+  return out;
+}
+
+export function decodeBinaryPxFrame(input: ArrayBuffer | Uint8Array): BinaryPxFrame | null {
+  const view = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (view.byteLength < 10) return null;
+  if (view[0] !== PX_MAGIC_0 || view[1] !== PX_MAGIC_1) return null;
+  const fmtByte = view[2];
+  if (fmtByte !== 1 && fmtByte !== 2) return null;
+  const tabLen = view[3]!;
+  if (tabLen === 0 || 8 + tabLen >= view.byteLength) return null;
+  const w = ((view[4]! << 8) | view[5]!) || 1;
+  const h = ((view[6]! << 8) | view[7]!) || 1;
+  const tab = textDecoder.decode(view.subarray(8, 8 + tabLen));
+  const bytes = view.subarray(8 + tabLen);
+  const format: BinaryPxFormat = fmtByte === 1 ? "webp" : "jpeg";
+  return {
+    tab,
+    w,
+    h,
+    format,
+    mime: format === "webp" ? "image/webp" : "image/jpeg",
+    bytes,
+  };
 }

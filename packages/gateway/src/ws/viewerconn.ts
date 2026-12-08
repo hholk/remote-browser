@@ -10,12 +10,13 @@ import { encodeMsg, type Down, type TabId } from "@mirror/protocol";
 
 export const STALL_BYTES = 8 * 1024 * 1024;
 export const RESUME_BYTES = 1 * 1024 * 1024;
+export const PX_DROP_BYTES = 512 * 1024;
 const WS_OPEN = 1;
 
 export interface ViewerSocket {
   readonly readyState: number;
   bufferedAmount: number;
-  send(data: string): void;
+  send(data: string | Uint8Array): void;
 }
 
 export interface ViewerConnOpts {
@@ -68,6 +69,14 @@ export class ViewerConn {
 
     this.socket.send(serialized);
     this.advanceCursor(msg);
+    return true;
+  }
+
+  /** Fast binary pixel frame send: drop immediately under backpressure without triggering DOM resync. */
+  sendBinaryPx(payload: Uint8Array): boolean {
+    if (!this.isOpen()) return false;
+    if (this.socket.bufferedAmount > PX_DROP_BYTES) return false;
+    this.socket.send(payload);
     return true;
   }
 

@@ -31,6 +31,9 @@ export interface ViewportAgreementDeps {
   snapshotRetryMs?: number;
   now?: () => number;
   gate?: ViewportInputGate;
+  /** In pixel-first mode, unlock input immediately after device metrics apply without waiting for a DOM snapshot. */
+  immediateUnlock?: boolean;
+  onViewportApplied?: (tabId: TabId, viewport: { w: number; h: number; dpr: number }) => void;
 }
 
 export interface ViewportAgreement {
@@ -76,6 +79,21 @@ export class ViewportInputGate {
     return true;
   }
 
+  /** Immediate unlock path for pixel-first tabs that never produce rrweb viewport snapshots. */
+  unlockImmediate(tabId: TabId, viewerId?: string): void {
+    const epoch = (this.requiredEpochs.get(tabId) ?? 0) + 1;
+    this.requiredEpochs.set(tabId, epoch);
+    this.pendingTabs.delete(tabId);
+    if (viewerId !== undefined) {
+      let viewerEpochs = this.acknowledgedEpochs.get(viewerId);
+      if (viewerEpochs === undefined) {
+        viewerEpochs = new Map();
+        this.acknowledgedEpochs.set(viewerId, viewerEpochs);
+      }
+      viewerEpochs.set(tabId, epoch);
+    }
+  }
+
   allowsInput(viewerId: string, tabId: TabId): boolean {
     if (this.pendingTabs.has(tabId)) return false;
     const requiredEpoch = this.requiredEpochs.get(tabId);
@@ -102,6 +120,7 @@ interface RequestedViewport {
 
 interface TabNegotiation {
   desired: RequestedViewport;
+  driverId: string;
   appliedRevision: number;
   applying: boolean;
   inFlight: boolean;
@@ -128,6 +147,20 @@ export function createViewportAgreement(deps: ViewportAgreementDeps): ViewportAg
       if (msg.t === "view-ack") return gate.acknowledge(viewerId, msg.tab, msg.epoch);
       if (!deps.isDriver(viewerId) || !isValidViewport(msg)) return false;
 
+      const existingHub = deps.hubFor(msg.tab);
+      const current = existingHub?.viewport;
+      const unchanged =
+        current !== null &&
+        current !== undefined &&
+        current.w === msg.w &&
+        current.h === msg.h &&
+        current.dpr === msg.dpr;
+      if (deps.immediateUnlock && unchanged) {
+        gate.unlockImmediate(msg.tab, viewerId);
+        deps.onViewportApplied?.(msg.tab, current);
+        return true;
+      }
+
       const desired: RequestedViewport = {
         revision: ++nextRevision,
         requestedAt: now(),
@@ -137,13 +170,15 @@ export function createViewportAgreement(deps: ViewportAgreementDeps): ViewportAg
       };
       const state = tabs.get(msg.tab) ?? {
         desired,
+        driverId: viewerId,
         appliedRevision: 0,
         applying: false,
         inFlight: false,
       };
       state.desired = desired;
+      state.driverId = viewerId;
       tabs.set(msg.tab, state);
-      gate.beginViewportChange(msg.tab);
+      if (!deps.immediateUnlock) gate.beginViewportChange(msg.tab);
       scheduleApply(msg.tab, state);
       return true;
     },
@@ -214,9 +249,14 @@ export function createViewportAgreement(deps: ViewportAgreementDeps): ViewportAg
       if (disposed) return;
       hub.viewport = { w: desired.w, h: desired.h, dpr: desired.dpr };
       state.appliedRevision = desired.revision;
-      state.inFlight = true;
-      scheduleSnapshotRetry(tabId, state);
-      hub.requestSnapshot("viewport");
+      if (deps.immediateUnlock) {
+        gate.unlockImmediate(tabId, state.driverId);
+        deps.onViewportApplied?.(tabId, hub.viewport);
+      } else {
+        state.inFlight = true;
+        scheduleSnapshotRetry(tabId, state);
+        hub.requestSnapshot("viewport");
+      }
     } catch {
       // Keep input locked and retry the latest request. A detached tab simply has no session on
       // the next attempt; a transient CDP failure cannot accidentally reopen stale input.

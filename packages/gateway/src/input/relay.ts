@@ -175,6 +175,7 @@ export function createInputRelay(deps: InputRelayDeps): InputRelay {
 
   async function resolvePoint(msg: Extract<InputMsg, { t: "ptr" }>): Promise<Point> {
     const fallback = clampToViewport(msg.tab, finiteOr(msg.vx, 0), finiteOr(msg.vy, 0));
+    if (msg.nodeId < 0) return fallback;
     let resolvedRect: ResolvedRect;
     try {
       resolvedRect = await resolveRect(msg.tab, msg.nodeId);

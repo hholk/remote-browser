@@ -1,3 +1,4 @@
+import { decodeBinaryPxFrame, encodeBinaryPxFrame } from "../src/wire";
 import { describe, expect, it } from "vitest";
 import { decodeDown, decodeUp, encodeMsg, Mod, type Down, type Up } from "../src/index";
 
@@ -90,5 +91,20 @@ describe("wire envelope", () => {
     expect(Mod.Ctrl).toBe(2);
     expect(Mod.Meta).toBe(4);
     expect(Mod.Shift).toBe(8);
+  });
+});
+
+describe("binary px frame codec", () => {
+  it("round-trips webp and jpeg binary frames without base64 overhead", () => {
+    const payload = new Uint8Array([0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4]);
+    const encoded = encodeBinaryPxFrame("tab-oauth-1", 1280, 720, "webp", payload);
+    const decoded = decodeBinaryPxFrame(encoded);
+    expect(decoded).not.toBeNull();
+    expect(decoded?.tab).toBe("tab-oauth-1");
+    expect(decoded?.w).toBe(1280);
+    expect(decoded?.h).toBe(720);
+    expect(decoded?.format).toBe("webp");
+    expect(decoded?.mime).toBe("image/webp");
+    expect(Array.from(decoded!.bytes)).toEqual(Array.from(payload));
   });
 });

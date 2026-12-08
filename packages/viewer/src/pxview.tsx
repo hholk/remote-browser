@@ -1,16 +1,15 @@
 /**
- * Pixel fallback view.
+ * High-speed hardware-accelerated pixel view.
  *
- * The mirror host is an imperative surface already (rrweb owns its iframe), so pixel mode uses
- * the same ownership model. The controller does not claim that surface until the first px frame.
- * Returning to dom removes an owned canvas; P2-PX-G immediately follows the mode message with a
- * canonical join snapshot, which rebuilds a fresh Replayer.
+ * Uses binary WebP/JPEG WebSocket frames decoded via createImageBitmap() on the GPU when available,
+ * with single-in-flight latest-frame-wins pacing so latency never accumulates.
  */
-import { Mod, type Down, type TabId, type Up } from "@mirror/protocol";
+import { Mod, type BinaryPxFrame, type Down, type TabId, type Up } from "@mirror/protocol";
 
 type ModeMessage = Extract<Down, { t: "mode" }>;
 type PxFrame = Extract<Down, { t: "px" }>;
 type PointerMessage = Extract<Up, { t: "ptr" }>;
+type RenderableFrame = PxFrame | BinaryPxFrame;
 
 export interface PxViewOptions {
   container: HTMLElement;
@@ -22,9 +21,14 @@ export interface PxViewOptions {
 
 export interface PxView {
   handle(message: ModeMessage | PxFrame): void;
+  handleBinary(frame: BinaryPxFrame): void;
   selectTab(tab: TabId): void;
   getCanvas(): HTMLCanvasElement | null;
   destroy(): void;
+}
+
+function isBinaryFrame(frame: RenderableFrame): frame is BinaryPxFrame {
+  return "bytes" in frame;
 }
 
 export function createPxView(options: PxViewOptions): PxView {
@@ -34,7 +38,7 @@ export function createPxView(options: PxViewOptions): PxView {
   let detachInput = () => {};
   let cancelPaint = () => {};
   let painting = false;
-  let pending: PxFrame | null = null;
+  let pending: RenderableFrame | null = null;
   let destroyed = false;
 
   const removeCanvas = () => {
@@ -68,14 +72,19 @@ export function createPxView(options: PxViewOptions): PxView {
     options.onEnterDom?.(tab);
   };
 
-  const render = (target: HTMLCanvasElement, frame: PxFrame) => {
+  const render = (target: HTMLCanvasElement, frame: RenderableFrame) => {
     painting = true;
-    cancelPaint = paintPxFrame(target, frame, options.createImage, () => {
+    const done = () => {
       painting = false;
       const next = pending;
       pending = null;
-      if (next !== null) render(target, next);
-    });
+      if (next !== null && !destroyed && canvas === target) render(target, next);
+    };
+    if (isBinaryFrame(frame)) {
+      cancelPaint = paintBinaryPxFrame(target, frame, done);
+    } else {
+      cancelPaint = paintPxFrame(target, frame, options.createImage, done);
+    }
   };
 
   return {
@@ -84,8 +93,6 @@ export function createPxView(options: PxViewOptions): PxView {
       if (message.t === "mode") {
         modes.set(message.tab, message.mode);
         if (message.tab !== activeTab) return;
-        // A mode announcement alone must not disturb rrweb's live iframe or its document-set
-        // observers. Pixel mode claims the shared host only when an actual frame is available.
         if (message.mode === "dom" && canvas !== null) enterDom(message.tab);
         return;
       }
@@ -93,6 +100,15 @@ export function createPxView(options: PxViewOptions): PxView {
       const target = enterPx(message.tab);
       if (painting) pending = message;
       else render(target, message);
+    },
+    handleBinary(frame) {
+      if (destroyed) return;
+      if (activeTab === null) activeTab = frame.tab;
+      if (frame.tab !== activeTab) return;
+      modes.set(frame.tab, "px");
+      const target = enterPx(frame.tab);
+      if (painting) pending = frame;
+      else render(target, frame);
     },
     selectTab(tab) {
       if (destroyed || tab === activeTab) return;
@@ -110,6 +126,82 @@ export function createPxView(options: PxViewOptions): PxView {
   };
 }
 
+export function paintBinaryPxFrame(
+  canvas: HTMLCanvasElement,
+  frame: Pick<BinaryPxFrame, "bytes" | "mime" | "w" | "h">,
+  onComplete: () => void = () => {},
+): () => void {
+  const context = canvas.getContext("2d", { alpha: false });
+  if (context === null) {
+    let live = true;
+    queueMicrotask(() => {
+      if (live) onComplete();
+    });
+    return () => {
+      live = false;
+    };
+  }
+
+  let live = true;
+  const bytes = new Uint8Array(frame.bytes.byteLength); bytes.set(frame.bytes); const blob = new Blob([bytes], { type: frame.mime });
+
+  if (typeof createImageBitmap === "function") {
+    void createImageBitmap(blob)
+      .then((bitmap) => {
+        if (!live) {
+          bitmap.close();
+          return;
+        }
+        const width = positiveDimension(bitmap.width || frame.w);
+        const height = positiveDimension(bitmap.height || frame.h);
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
+        canvas.dataset.logicalW = String(positiveDimension(frame.w));
+        canvas.dataset.logicalH = String(positiveDimension(frame.h));
+        context.drawImage(bitmap, 0, 0, width, height);
+        bitmap.close();
+        live = false;
+        onComplete();
+      })
+      .catch(() => {
+        if (!live) return;
+        live = false;
+        onComplete();
+      });
+    return () => {
+      live = false;
+    };
+  }
+
+  const objectUrl = URL.createObjectURL(blob);
+  const image = new Image();
+  image.onload = () => {
+    URL.revokeObjectURL(objectUrl);
+    if (!live) return;
+    const width = positiveDimension(image.naturalWidth || frame.w);
+    const height = positiveDimension(image.naturalHeight || frame.h);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    canvas.dataset.logicalW = String(positiveDimension(frame.w));
+    canvas.dataset.logicalH = String(positiveDimension(frame.h));
+    context.drawImage(image, 0, 0, width, height);
+    live = false;
+    onComplete();
+  };
+  image.onerror = () => {
+    URL.revokeObjectURL(objectUrl);
+    if (!live) return;
+    live = false;
+    onComplete();
+  };
+  image.src = objectUrl;
+  return () => {
+    live = false;
+    image.onload = null;
+    image.onerror = null;
+  };
+}
+
 export function paintPxFrame(
   canvas: HTMLCanvasElement,
   frame: Pick<PxFrame, "data" | "w" | "h">,
@@ -119,8 +211,12 @@ export function paintPxFrame(
   const context = canvas.getContext("2d");
   if (context === null) {
     let live = true;
-    queueMicrotask(() => { if (live) onComplete(); });
-    return () => { live = false; };
+    queueMicrotask(() => {
+      if (live) onComplete();
+    });
+    return () => {
+      live = false;
+    };
   }
   const image = createImage();
   let live = true;
@@ -161,6 +257,7 @@ export function attachPxInput(options: PxInputOptions): () => void {
   const now = options.now ?? Date.now;
   const schedule = options.setTimer ?? setTimeout;
   const cancel = options.clearTimer ?? clearTimeout;
+  const MOVE_INTERVAL_MS = 16;
   let lastMoveAt = Number.NEGATIVE_INFINITY;
   let trailing: MouseEvent | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -196,7 +293,7 @@ export function attachPxInput(options: PxInputOptions): () => void {
   const onMove = (event: MouseEvent) => {
     if (!event.isTrusted) return;
     const elapsed = now() - lastMoveAt;
-    if (elapsed >= 50) {
+    if (elapsed >= MOVE_INTERVAL_MS) {
       if (timer !== null) cancel(timer);
       timer = null;
       trailing = null;
@@ -204,7 +301,7 @@ export function attachPxInput(options: PxInputOptions): () => void {
       sendPointer(event, "move");
     } else {
       trailing = event;
-      if (timer === null) timer = schedule(flushMove, Math.max(0, 50 - elapsed));
+      if (timer === null) timer = schedule(flushMove, Math.max(0, MOVE_INTERVAL_MS - elapsed));
     }
   };
   const onDown = (event: MouseEvent) => {
@@ -220,11 +317,28 @@ export function attachPxInput(options: PxInputOptions): () => void {
     event.preventDefault();
     sendPointer(event, "wheel");
   };
+  const onPaste = (event: ClipboardEvent) => {
+    if (options.canvas.ownerDocument.activeElement !== options.canvas) return;
+    const text = event.clipboardData?.getData("text/plain");
+    if (!text) return;
+    event.preventDefault();
+    options.send({ t: "text", tab: options.tab, insert: text });
+  };
   const onKey = (event: KeyboardEvent, kind: "down" | "up") => {
     if (!event.isTrusted) return;
+    // Allow browser native paste shortcut (Cmd+V / Ctrl+V) to fire the paste event cleanly.
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "v") {
+      return;
+    }
     event.preventDefault();
-    if (event.key === "@" && !event.metaKey && (!event.ctrlKey || event.altKey)) {
-      if (kind === "down") options.send({ t: "text", tab: options.tab, insert: "@" });
+    // International Option / AltGr printable characters (@, €, [, ], {, }, \, ~, |)
+    if (
+      event.key.length === 1 &&
+      !event.metaKey &&
+      (event.altKey || event.key === "@") &&
+      (!event.ctrlKey || event.altKey)
+    ) {
+      if (kind === "down") options.send({ t: "text", tab: options.tab, insert: event.key });
       return;
     }
     options.send({
@@ -249,6 +363,7 @@ export function attachPxInput(options: PxInputOptions): () => void {
   options.canvas.addEventListener("keydown", onKeyDown);
   options.canvas.addEventListener("keyup", onKeyUp);
   options.canvas.addEventListener("contextmenu", onContextMenu);
+  options.canvas.ownerDocument?.addEventListener?.("paste", onPaste);
   return () => {
     options.canvas.removeEventListener("mousemove", onMove);
     options.canvas.removeEventListener("mousedown", onDown);
@@ -257,6 +372,7 @@ export function attachPxInput(options: PxInputOptions): () => void {
     options.canvas.removeEventListener("keydown", onKeyDown);
     options.canvas.removeEventListener("keyup", onKeyUp);
     options.canvas.removeEventListener("contextmenu", onContextMenu);
+    options.canvas.ownerDocument?.removeEventListener?.("paste", onPaste);
     if (timer !== null) cancel(timer);
   };
 }
@@ -266,15 +382,17 @@ function rawCanvasPoint(
   event: Pick<MouseEvent, "clientX" | "clientY">,
 ): { vx: number; vy: number } {
   const rect = canvas.getBoundingClientRect();
+  const logicalW = Number(canvas.dataset?.logicalW) || canvas.width;
+  const logicalH = Number(canvas.dataset?.logicalH) || canvas.height;
   return {
-    vx: scalePoint(event.clientX - rect.left, rect.width, canvas.width),
-    vy: scalePoint(event.clientY - rect.top, rect.height, canvas.height),
+    vx: scalePoint(event.clientX - rect.left, rect.width, logicalW),
+    vy: scalePoint(event.clientY - rect.top, rect.height, logicalH),
   };
 }
 
-function scalePoint(offset: number, rendered: number, intrinsic: number): number {
+function scalePoint(offset: number, rendered: number, target: number): number {
   if (!Number.isFinite(rendered) || rendered <= 0) return 0;
-  return Math.max(0, Math.min(intrinsic - Number.EPSILON, (offset / rendered) * intrinsic));
+  return Math.max(0, Math.min(target - Number.EPSILON, (offset / rendered) * target));
 }
 
 function positiveDimension(value: number): number {

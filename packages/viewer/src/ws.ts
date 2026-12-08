@@ -4,7 +4,14 @@
  * There is deliberately no resume cursor: a reconnect asks the mirror to discard its local
  * state and the gateway supplies a fresh snapshot (D10).
  */
-import { decodeDown, encodeMsg, type Down, type Up } from "@mirror/protocol";
+import {
+  decodeBinaryPxFrame,
+  decodeDown,
+  encodeMsg,
+  type BinaryPxFrame,
+  type Down,
+  type Up,
+} from "@mirror/protocol";
 
 export interface GatewaySocket {
   send(msg: Up): void;
@@ -15,6 +22,7 @@ export type GatewayConnectionState = "connecting" | "open" | "closed";
 
 interface WebSocketLike {
   readonly readyState: number;
+  binaryType?: string;
   onopen: (() => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onclose: (() => void) | null;
@@ -25,6 +33,7 @@ interface WebSocketLike {
 export interface GatewaySocketOptions {
   /** Called for every state transition. `reconnected` is true after the first successful open. */
   onStateChange?(state: GatewayConnectionState, reconnected: boolean): void;
+  onBinaryPx?(frame: BinaryPxFrame): void;
   onProtocolError?(error: Error): void;
   reconnectDelayMs?: number;
   socketFactory?(url: string): WebSocketLike;
@@ -83,6 +92,7 @@ export function connectGateway(
     if (disposed) return;
     notify("connecting");
     const current = makeSocket(url);
+    if ("binaryType" in current) current.binaryType = "arraybuffer";
     socket = current;
 
     current.onopen = () => {
@@ -99,6 +109,19 @@ export function connectGateway(
 
     current.onmessage = (event) => {
       if (disposed || current !== socket) return;
+      if (event.data instanceof ArrayBuffer || event.data instanceof Uint8Array) {
+        const frame = decodeBinaryPxFrame(event.data);
+        if (frame !== null) options.onBinaryPx?.(frame);
+        return;
+      }
+      if (typeof Blob !== "undefined" && event.data instanceof Blob) {
+        void event.data.arrayBuffer().then((buf) => {
+          if (disposed || current !== socket) return;
+          const frame = decodeBinaryPxFrame(buf);
+          if (frame !== null) options.onBinaryPx?.(frame);
+        });
+        return;
+      }
       try {
         const message = decodeDown(String(event.data));
         if (message.t === "pong") {

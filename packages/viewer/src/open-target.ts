@@ -1,7 +1,9 @@
 const ORIGIN = "https://connect-ph.beinsports.com";
+const CHATGPT_URL = "https://chatgpt.com/";
 
-/** Resolve only supported, relative beIN paths; never accept an external URL. */
+/** Resolve only supported beIN relative paths or named experiences; never accept arbitrary external URLs. */
 export function openTarget(value: string): string | null {
+  if (value === "chatgpt") return CHATGPT_URL;
   if (!value.startsWith("/") || value.startsWith("//") || /[\\#\x00-\x1f\x7f]/.test(value)) return null;
   const question = value.indexOf("?");
   const path = question < 0 ? value : value.slice(0, question);

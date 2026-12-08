@@ -31,6 +31,8 @@ export interface TabLifecycleOpts {
   rewrite?: RewriteStage;
   debounceMs?: number;
   createHub?: (target: TargetRef) => TabHub;
+  onActiveTabChange?: (tabId: string | undefined) => void;
+  defaultMode?: "dom" | "px";
   onError?: (error: unknown) => void;
 }
 
@@ -73,6 +75,7 @@ export function createTabLifecycle(opts: TabLifecycleOpts): TabLifecycle {
   const tabs = new Map<string, TabState>();
   const targetInfo = new Map<string, BrowserTargetInfo>();
   const order: string[] = [];
+  const openers = new Map<string, string>();
   let activeTabId: string | undefined;
   let disposed = false;
   let broadcastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -90,10 +93,13 @@ export function createTabLifecycle(opts: TabLifecycleOpts): TabLifecycle {
     const info = targetInfo.get(tabId);
     let faviconUrl: string | undefined;
     try {
-      const evaluated = (await opts.browser.send(state.target.sessionId, "Runtime.evaluate", {
-        expression: FAVICON_EXPRESSION,
-        returnByValue: true,
-      })) as EvaluationResult;
+      const evaluated = (await Promise.race([
+        opts.browser.send(state.target.sessionId, "Runtime.evaluate", {
+          expression: FAVICON_EXPRESSION,
+          returnByValue: true,
+        }) as Promise<EvaluationResult>,
+        new Promise<EvaluationResult>((r) => setTimeout(() => r({}), 250)),
+      ])) as EvaluationResult;
       if (typeof evaluated.result?.value === "string") faviconUrl = evaluated.result.value;
     } catch {
       // A navigation can replace the execution context during the lookup. The target URL gives
@@ -167,16 +173,22 @@ export function createTabLifecycle(opts: TabLifecycleOpts): TabLifecycle {
     const changed = activeTabId !== tabId;
     activeTabId = tabId;
     scheduleTabsBroadcast();
-    if (changed) publishCatchUp(state);
+    if (changed) {
+      opts.onActiveTabChange?.(tabId);
+      if (state.hub.mode === "dom") publishCatchUp(state);
+    }
   };
 
   const remove = (tabId: string): { wasActive: boolean; neighbor?: string } => {
     const index = order.indexOf(tabId);
     const wasActive = activeTabId === tabId;
+    const opener = openers.get(tabId);
+    openers.delete(tabId);
     tabs.delete(tabId);
     targetInfo.delete(tabId);
     if (index >= 0) order.splice(index, 1);
-    const neighbor = wasActive ? (order[index] ?? order[index - 1]) : undefined;
+    const preferred = opener !== undefined && tabs.has(opener) ? opener : undefined;
+    const neighbor = wasActive ? (preferred ?? order[index] ?? order[index - 1]) : undefined;
     if (wasActive) activeTabId = undefined;
     scheduleTabsBroadcast();
     return { wasActive, ...(neighbor === undefined ? {} : { neighbor }) };
@@ -201,6 +213,7 @@ export function createTabLifecycle(opts: TabLifecycleOpts): TabLifecycle {
     }
     await sendBrowser("Target.activateTarget", { targetId: result.targetId });
     activeTabId = result.targetId;
+    opts.onActiveTabChange?.(activeTabId);
     scheduleTabsBroadcast();
   };
 
@@ -236,16 +249,34 @@ export function createTabLifecycle(opts: TabLifecycleOpts): TabLifecycle {
         tabId: target.targetId,
         ...(opts.rewrite === undefined ? {} : { rewrite: opts.rewrite }),
       });
+    if (opts.defaultMode === "px") hub.mode = "px";
     const state = { target, hub };
     tabs.set(target.targetId, state);
     if (!order.includes(target.targetId)) order.push(target.targetId);
-    activeTabId ??= target.targetId;
-    hub.onNeedSnapshot(() =>
-      opts.agentLink.sendCmd(target.targetId, { cmd: "snapshot" }).then((result) => {
-        if (!result.ok) throw new Error(result.err ?? "snapshot command failed");
-      }),
-    );
+    const hadExistingTab = activeTabId !== undefined && activeTabId !== target.targetId;
+    const openerId =
+      target.openerTabId !== undefined && tabs.has(target.openerTabId)
+        ? target.openerTabId
+        : hadExistingTab
+          ? activeTabId
+          : undefined;
+    if (openerId !== undefined) openers.set(target.targetId, openerId);
+    const shouldFocusPopup = opts.defaultMode === "px" && hadExistingTab;
+    if (activeTabId === undefined) {
+      activeTabId = target.targetId;
+      opts.onActiveTabChange?.(activeTabId);
+    }
+    if (opts.defaultMode !== "px") {
+      hub.onNeedSnapshot(() =>
+        opts.agentLink.sendCmd(target.targetId, { cmd: "snapshot" }).then((result) => {
+          if (!result.ok) throw new Error(result.err ?? "snapshot command failed");
+        }),
+      );
+    }
     scheduleTabsBroadcast();
+    if (shouldFocusPopup) {
+      void activate(target.targetId).catch(report);
+    }
 
     void (async () => {
       try {

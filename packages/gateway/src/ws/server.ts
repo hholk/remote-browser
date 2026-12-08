@@ -109,6 +109,12 @@ export class Fanout {
     this.pending.set(msg.tab, { msg: batched, timer });
   }
 
+  broadcastBinaryPx(payload: Uint8Array): void {
+    for (const viewer of this.viewers) {
+      viewer.sendBinaryPx(payload);
+    }
+  }
+
   flushAll(): void {
     for (const tabId of [...this.pending.keys()]) this.flushTab(tabId);
   }
@@ -154,6 +160,7 @@ export interface WsServerOpts {
   hubs(): Iterable<TabHub>;
   path?: string;
   batchMs?: number;
+  perMessageDeflate?: boolean;
   viewerConn?: ViewerConnOpts;
   /** Test-only application-frame RTT shim; half is applied in each WS direction. */
   simulatedRttMs?: number;
@@ -179,9 +186,13 @@ export function createWsServer(opts: WsServerOpts): WsServer {
   }
   const oneWayDelayMs = simulatedRttMs / 2;
   const fanout = new Fanout(opts.batchMs, opts.deltaChaos);
-  const webSocketServer = new WebSocketServer({ noServer: true, perMessageDeflate: true });
+  const webSocketServer = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: opts.perMessageDeflate ?? true,
+  });
 
-  const joinPayload = (): Down[] => [...opts.hubs()].flatMap((hub) => hub.joinPayload());
+  const joinPayload = (): Down[] =>
+    [...opts.hubs()].flatMap((hub) => (hub.mode === "px" ? [] : hub.joinPayload()));
 
   webSocketServer.on("connection", (socket: WebSocket, request: IncomingMessage) => {
     const viewerSocket: ViewerSocket =
@@ -291,7 +302,7 @@ class DelayedViewerSocket implements ViewerSocket {
     // `ws` owns this counter; ViewerSocket keeps it writable only for the fan-out test double.
   }
 
-  send(data: string): void {
+  send(data: string | Uint8Array): void {
     delay(this.delayMs, () => {
       if (this.socket.readyState === this.socket.OPEN) this.socket.send(data);
     });

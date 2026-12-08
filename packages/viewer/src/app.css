@@ -669,3 +669,34 @@ body,
   .download-dismiss:hover { color: #fff; background: #465164; }
   .clipboard-error { color: #ff9aab; }
 }
+
+#region-switcher {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+
+#region-switcher .region-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid #4a5566;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#region-switcher .region-btn.active {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #ffffff;
+  cursor: default;
+}
+
+.px-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  outline: none;
+  background: #0f131a;
+}

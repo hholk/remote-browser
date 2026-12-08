@@ -34,6 +34,8 @@ interface ClipboardAgentMsg {
 export interface AgentLinkOptions {
   /** Relays private agent clipboard messages onto the frozen viewer Down lane. */
   publishClipboard?: (message: ClipboardDown) => void;
+  /** Skip rrweb/DOM script injection completely (pixel-first mode for OAuth stability & speed). */
+  skipInjection?: boolean;
 }
 
 interface Waiter<T> {
@@ -252,6 +254,14 @@ export function createAgentLink(browser: BrowserHandle, options: AgentLinkOption
     };
     statesByTarget.set(target.targetId, state);
     statesBySession.set(target.sessionId, state);
+
+    if (options.skipInjection) {
+      void (async () => {
+        await browser.send(target.sessionId, "Page.enable").catch(() => undefined);
+        await browser.send(target.sessionId, "Runtime.runIfWaitingForDebugger").catch(() => undefined);
+      })();
+      return;
+    }
 
     void injectAgent(browser, target).catch(async (cause: unknown) => {
       // Do not leave Chromium paused if an attach step fails. The failed stream makes the

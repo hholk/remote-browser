@@ -30,7 +30,10 @@ import "@rrweb/replay/dist/style.css";
 import "./app.css";
 
 function gatewayUrl(): string {
+  const current = new URL(window.location.href);
   const url = new URL("/ws", window.location.href);
+  const region = current.searchParams.get("region");
+  if (region === "ph" || region === "de") url.searchParams.set("region", region);
   url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   return url.href;
 }
@@ -82,6 +85,8 @@ export function App() {
   const [activeTab, setActiveTab] = useState<TabId | null>(null);
   const [tabs, setTabs] = useState<Extract<Down, { t: "tabs" }>["tabs"]>([]);
   const [modeByTab, setModeByTab] = useState<Record<TabId, "dom" | "px" | undefined>>({});
+  const [regionInfo, setRegionInfo] = useState<{ region: string; regions: { id: string; label: string }[] } | null>(null);
+  const [switchingRegion, setSwitchingRegion] = useState(false);
   const [resyncByTab, setResyncByTab] = useState<Record<TabId, ResyncTabState | undefined>>({});
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [bufferMs, setBufferMs] = useState(DEFAULT_LIVE_BUFFER_MS);
@@ -128,22 +133,35 @@ export function App() {
       }
     };
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
-    const reportViewport = () => {
+    let lastSentView: { tab: TabId; w: number; h: number; dpr: number } | null = null;
+    const reportViewport = (force = false) => {
       resizeTimer = null;
       if (!driver || currentTab === null) return;
       const w = host.clientWidth;
       const h = host.clientHeight;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
       if (w <= 0 || h <= 0) return;
-      socket?.send({ t: "view", tab: currentTab, w, h, dpr: window.devicePixelRatio || 1 });
+      if (
+        !force &&
+        lastSentView !== null &&
+        lastSentView.tab === currentTab &&
+        lastSentView.w === w &&
+        lastSentView.h === h &&
+        lastSentView.dpr === dpr
+      ) {
+        return;
+      }
+      lastSentView = { tab: currentTab, w, h, dpr };
+      socket?.send({ t: "view", tab: currentTab, w, h, dpr });
     };
     const reportViewportNow = () => {
       if (resizeTimer !== null) clearTimeout(resizeTimer);
       resizeTimer = null;
-      reportViewport();
+      reportViewport(true);
     };
-    const scheduleViewport = (delay = 300) => {
+    const scheduleViewport = (delay = 80) => {
       if (resizeTimer !== null) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(reportViewport, delay);
+      resizeTimer = setTimeout(() => reportViewport(false), delay);
     };
     const echo = createEchoFilter();
     const uploads = createFileUploadRelay({
@@ -279,6 +297,7 @@ export function App() {
           maybeNavigate();
         }
         if (message.t === "presence") setViewers(message.viewers);
+        if (message.t === "region") setRegionInfo({ region: message.region, regions: message.regions });
         if (message.t === "clip") {
           setClipboardText(message.text);
           setClipboardError(null);
@@ -321,6 +340,10 @@ export function App() {
         }
       },
       {
+        onBinaryPx(frame) {
+          ensurePxView().handleBinary(frame);
+          setModeByTab((current) => (current[frame.tab] === "px" ? current : { ...current, [frame.tab]: "px" }));
+        },
         onRttSample(sample) {
           clock.observeRtt(sample);
           setRttMs(sample);
@@ -367,6 +390,34 @@ export function App() {
       />
       <header id="connection-state" data-state={connection}>
         <span>{connection}</span>
+        {regionInfo !== null && regionInfo.regions.length > 0 && (
+          <div id="region-switcher" role="group" aria-label="VPN Region">
+            {regionInfo.regions.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={item.id === regionInfo.region ? "region-btn active" : "region-btn"}
+                disabled={switchingRegion || item.id === regionInfo.region}
+                onClick={() => {
+                  setSwitchingRegion(true);
+                  const nextUrl = new URL(window.location.href);
+                  nextUrl.searchParams.set("region", item.id);
+                  void fetch("/api/region", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ region: item.id }),
+                  })
+                    .catch(() => undefined)
+                    .finally(() => {
+                      window.location.assign(nextUrl.pathname + nextUrl.search);
+                    });
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
         <AtButton tab={activeTab} connection={connection} viewerId={viewerId} driverId={driverId}
           send={(message) => socketRef.current?.send(message)} />
         <Presence

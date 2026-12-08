@@ -114,8 +114,23 @@ async function main(): Promise<void> {
   // AgentLink is constructed before websocket fanout. Once publish exists below, clipboard
   // binding messages are relayed directly onto the frozen `clip` Down lane.
   let publishClipboard: ((message: Extract<Down, { t: "clip" }>) => void) | undefined;
+  const defaultMode: "dom" | "px" = process.env.MIRROR_DEFAULT_MODE === "px" ? "px" : "dom";
+  const pxFormat = process.env.MIRROR_PX_FORMAT === "jpeg" ? "jpeg" : "webp";
+  const pxQuality = envNonNegativeInt("MIRROR_PX_QUALITY", pxFormat === "webp" ? 78 : 68) || 78;
+  const activeRegion = process.env.MIRROR_REGION?.trim() || "";
+  const availableRegions: { id: string; label: string }[] = (() => {
+    try {
+      const raw = process.env.MIRROR_REGIONS_JSON;
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  })();
   const agent = createAgentLink(browser, {
     publishClipboard: (message) => publishClipboard?.(message),
+    skipInjection: defaultMode === "px",
   });
   const app = Fastify({ logger: false });
   registerSecurityHeaders(app);
@@ -191,6 +206,11 @@ async function main(): Promise<void> {
     sessionFor: (tabId) => targets.get(tabId)?.sessionId,
     hubFor: (tabId) => tabs?.hubFor(tabId),
     isDriver,
+    debounceMs: defaultMode === "px" ? 50 : 300,
+    immediateUnlock: defaultMode === "px",
+    onViewportApplied: (tabId) => {
+      screencast?.refreshViewport(tabId);
+    },
   });
   const inputRelay = createInputRelay({
     agentLink: agent,
@@ -206,6 +226,7 @@ async function main(): Promise<void> {
   const ws = createWsServer({
     server: app.server,
     hubs: () => tabs?.hubs() ?? [],
+    perMessageDeflate: defaultMode !== "px",
     authorizeUpgrade: (request) =>
       e2eMode || (accessGate.authorizeUpgrade(request) && sessionGuard.authorizeUpgrade(request)),
     simulatedRttMs: e2eMode ? envNonNegativeInt("MIRROR_E2E_WS_RTT_MS", 0) : 0,
@@ -237,9 +258,22 @@ async function main(): Promise<void> {
       });
       viewersById.set(viewerId, viewer);
       connectedViewerIds.add(viewerId);
+      if (activeRegion && availableRegions.length > 0) {
+        const regionMsg: Down = { t: "region", region: activeRegion, regions: availableRegions };
+        viewer.send(regionMsg, encodeMsg(regionMsg));
+      }
       void tabs
         ?.tabsMessage()
-        .then((message) => viewer.send(message, encodeMsg(message)))
+        .then((message) => {
+          viewer.send(message, encodeMsg(message));
+          const currentActive = tabs?.activeTabId;
+          if (currentActive !== undefined && defaultMode === "px") {
+            const modeMsg: Down = { t: "mode", tab: currentActive, mode: "px" };
+            viewer.send(modeMsg, encodeMsg(modeMsg));
+            screencast?.setActiveTab(currentActive);
+            screencast?.sendKeyframe(currentActive);
+          }
+        })
         .catch((error: unknown) => {
           if (!stopping) console.error("initial tabs message failed", error);
         });
@@ -266,6 +300,14 @@ async function main(): Promise<void> {
     sessionId: SESSION_ID,
     assetTokenKey,
     publish,
+    defaultMode,
+    onActiveTabChange: (tabId) => {
+      screencast?.setActiveTab(tabId);
+      if (tabId !== undefined && defaultMode === "px") {
+        const currentDriver = [...connectedViewerIds].find((id) => isDriver(id));
+        if (currentDriver !== undefined) viewport.gate.unlockImmediate(tabId, currentDriver);
+      }
+    },
     onError: (error) => {
       if (!stopping) console.error("tab lifecycle failed", error);
     },
@@ -378,6 +420,11 @@ async function main(): Promise<void> {
     browser,
     hubFor: (tabId) => tabs?.hubFor(tabId),
     publish,
+    publishBinaryPx: (payload) => ws.fanout.broadcastBinaryPx(payload),
+    defaultMode,
+    format: pxFormat,
+    quality: pxQuality,
+    activeTabId: () => tabs?.activeTabId,
     onError: (error) => {
       if (!stopping) console.error("screencast failed", error);
     },
@@ -386,6 +433,8 @@ async function main(): Promise<void> {
   app.get("/healthz", async () => ({
     ok: browser.isAlive?.() !== false,
     browser: browser.isAlive?.() !== false,
+    mode: defaultMode,
+    ...(activeRegion ? { region: activeRegion } : {}),
   }));
 
   // The live smoke harness needs a pipe-safe way to drive the authoritative Chromium. These
